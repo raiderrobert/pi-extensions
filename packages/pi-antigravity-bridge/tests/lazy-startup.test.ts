@@ -19,6 +19,34 @@ vi.mock("@estebanforge/pi-ask-shared", async (original) => {
 	observed.loaded.add("@estebanforge/pi-ask-shared");
 	return original();
 });
+vi.mock("../src/bind.js", async (original) => {
+	observed.loaded.add("bindings");
+	return original();
+});
+vi.mock("../src/config.js", async (original) => {
+	observed.loaded.add("config");
+	return original();
+});
+vi.mock("../src/runtime.js", async (original) => {
+	observed.loaded.add("runtime");
+	return original();
+});
+vi.mock("../src/model-catalog.js", async (original) => {
+	observed.loaded.add("model-catalog");
+	return original();
+});
+vi.mock("../src/ask-shell.js", async (original) => {
+	observed.loaded.add("ask-shell");
+	return original();
+});
+vi.mock("../src/web-shell.js", async (original) => {
+	observed.loaded.add("web-shell");
+	return original();
+});
+vi.mock("../src/lazy-text.js", async (original) => {
+	observed.loaded.add("lazy-text");
+	return original();
+});
 vi.mock("../src/ask-registration.js", async (original) => {
 	observed.loaded.add("../src/ask-registration.js");
 	return original();
@@ -191,6 +219,25 @@ test("an ungated AskAntigravity call activates a cold session", async () => {
 	try {
 		await session.tools.get("AskAntigravity")!.execute("t1", { prompt: "test", timeoutMinutes: 0 }, undefined, undefined, { cwd: session.cwd } as never);
 		expect(observed.starts).toBe(starts + 1);
+	} finally {
+		await session.shutdown();
+	}
+});
+
+test.each([
+	"",
+	"Available models\n--invalid-token\ngpt-oss-hide\n",
+	"gemini-3.8-flash-high Label\ngemini-3.8-flash-low\nclaude-new-xhigh\nclaude-new-medium\nfixed-one-high\nfixed-one-low\ngemini-new-low",
+])("the startup picker matches the runtime catalog for %j", async (raw) => {
+	const { entriesFromRaw, FALLBACK_MODELS, toPiModel } = await import("../src/model-catalog.js");
+	const entries = entriesFromRaw(raw);
+	const expected = (entries.length ? entries : FALLBACK_MODELS).map(entry => {
+		const { provider, baseUrl, ...model } = toPiModel(entry, ["text", "image"]);
+		return model;
+	});
+	const session = await startSession({}, {}, "antigravity", raw);
+	try {
+		expect(session.providerDef?.models).toEqual(expected);
 	} finally {
 		await session.shutdown();
 	}

@@ -162,6 +162,29 @@ afterEach(async () => {
 	}
 });
 
+test("the last registered provider routes a cold stream to an earlier session", async () => {
+	const h = await setupHarness();
+	activeCleanup = h.cleanup;
+	const first = await h.mount();
+	const last = await h.mount();
+	const context = (sessionId: string) => makeCtx(h.workspace, {
+		sessionId, sessionFile: path.join(h.dir, sessionId + ".jsonl"), leafId: "tip", branchLen: 1,
+	});
+	const a = context("first");
+	const b = context("last");
+	await first.emit("session_start", { reason: "startup" }, a);
+	await last.emit("session_start", { reason: "startup" }, b);
+	try {
+		await h.runTurn(last.streamSimple, "first");
+		const store = await bridgeRealm().store();
+		expect(store.get(sessionKey({ sessionId: "first" }, h.workspace, "acp"))).not.toBeNull();
+		expect(store.get(sessionKey({ sessionId: "last" }, h.workspace, "acp"))).toBeNull();
+	} finally {
+		await last.emit("session_shutdown", { reason: "quit" }, b);
+		await first.emit("session_shutdown", { reason: "quit" }, a);
+	}
+});
+
 describe("tip /clone handler handoff", () => {
 	test("binds cloned session across session_before_fork -> session_shutdown -> session_start using branch length", async () => {
 		const h = await setupHarness();

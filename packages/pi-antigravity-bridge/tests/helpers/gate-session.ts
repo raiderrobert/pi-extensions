@@ -40,11 +40,13 @@ function nooped<T extends object>(base: T): T {
 	}) as T;
 }
 
+type RegisteredProvider = { streamSimple?: BridgeStreamSimple; models: unknown[] };
+
 export interface GateSession {
 	tools: Map<string, AnyToolDefinition>;
 	home: string;
 	cwd: string;
-	providerDef: { streamSimple?: BridgeStreamSimple } | undefined;
+	providerDef: RegisteredProvider | undefined;
 	commands: Map<string, () => Promise<void>>;
 	select: () => Promise<void>;
 	beforeTurn: () => Promise<void>;
@@ -57,6 +59,7 @@ export async function startSession(
 	config: Record<string, unknown>,
 	settings: { shellCommandPrefix?: string; shellPath?: string } | (() => never),
 	provider = "antigravity",
+	catalog?: string,
 ): Promise<GateSession> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-gate-"));
 	const agentDir = path.join(dir, "agent");
@@ -66,6 +69,9 @@ export async function startSession(
 	fs.mkdirSync(home);
 	fs.mkdirSync(workspace);
 	fs.writeFileSync(path.join(agentDir, "antigravity-bridge", "config.json"), JSON.stringify(config));
+	if (catalog !== undefined) {
+		fs.writeFileSync(path.join(agentDir, "antigravity-bridge", "models-cache.json"), JSON.stringify({ raw: catalog, savedAt: 1 }));
+	}
 	// Stub agy: model discovery and version probes fail fast instead of
 	// spawning the real CLI.
 	const agy = path.join(dir, "agy");
@@ -86,7 +92,7 @@ export async function startSession(
 	};
 	const tools = new Map<string, AnyToolDefinition>();
 	const handlers: Record<string, Handler[]> = {};
-	let providerDef: { streamSimple?: BridgeStreamSimple } | undefined;
+	let providerDef: RegisteredProvider | undefined;
 	const commands = new Map<string, () => Promise<void>>();
 	const pi = nooped({
 		registerCommand: (name: string, command: { handler: (args: string, context: unknown) => Promise<void> }) => {
@@ -95,7 +101,7 @@ export async function startSession(
 		registerTool: (tool: AnyToolDefinition) => {
 			tools.set(tool.name, tool);
 		},
-		registerProvider: (_name: string, def: { streamSimple?: BridgeStreamSimple }) => {
+		registerProvider: (_name: string, def: RegisteredProvider) => {
 			providerDef = def;
 		},
 		getSettings: typeof settings === "function" ? settings : () => settings,

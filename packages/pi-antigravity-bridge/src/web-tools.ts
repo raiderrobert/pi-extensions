@@ -20,7 +20,6 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Type } from "typebox";
 import { agySpawnDetached, killAgyTree } from "./agy-spawn.js";
 import { redactText } from "./redact.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -277,11 +276,16 @@ export function registerWebTools(
 		name: "agy_web_search",
 		label: "Antigravity Web Search",
 		description: `Search the live web via Google Antigravity. Returns a short cited answer, not raw results. Use when the question needs current information. ${QUOTA_NOTE}`,
-		parameters: Type.Object({
-			query: Type.String({
-				description: `What to search for. Max ${MAX_QUERY_CHARS} characters.`,
-			}),
-		}),
+		parameters: {
+			type: "object",
+			required: ["query"],
+			properties: {
+				query: {
+					type: "string",
+					description: `What to search for. Max ${MAX_QUERY_CHARS} characters.`,
+				},
+			},
+		} as const,
 		async execute(_toolCallId, params, signal) {
 			const query = typeof params.query === "string" ? params.query.trim() : "";
 			if (query === "") return toolError("query must be a non-empty string");
@@ -304,11 +308,16 @@ export function registerWebTools(
 		name: "agy_read_url",
 		label: "Antigravity Read URL",
 		description: `Fetch the content of a public http(s) URL via Google Antigravity and get its main content back as text. Use for pages you need to read. ${QUOTA_NOTE}`,
-		parameters: Type.Object({
-			url: Type.String({
-				description: "Absolute http(s) URL to read.",
-			}),
-		}),
+		parameters: {
+			type: "object",
+			required: ["url"],
+			properties: {
+				url: {
+					type: "string",
+					description: "Absolute http(s) URL to read.",
+				},
+			},
+		} as const,
 		async execute(_toolCallId, params, signal) {
 			const raw = typeof params.url === "string" ? params.url.trim() : "";
 			let url: URL;

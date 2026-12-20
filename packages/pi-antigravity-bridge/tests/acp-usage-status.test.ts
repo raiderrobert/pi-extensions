@@ -81,6 +81,7 @@ async function createHarness(
 	await factory(pi);
 
 	const ctx = nooped({
+		model: { provider: "antigravity" },
 		hasUI: opts.hasUI ?? true,
 		mode: opts.hasUI === false ? "print" : "tui",
 		ui: nooped({
@@ -95,6 +96,8 @@ async function createHarness(
 	const emit = async (name: string, event: unknown = {}) => {
 		for (const h of handlers[name] ?? []) await h(event, ctx);
 	};
+
+	await emit("session_start", { reason: "startup" });
 
 	const logsDir = path.join(rootDir, "extensions-data", "estebanforge", "pi-antigravity-bridge", "logs");
 

@@ -45,6 +45,8 @@ export interface GateSession {
 	home: string;
 	cwd: string;
 	providerDef: { streamSimple?: BridgeStreamSimple } | undefined;
+	commands: Map<string, () => Promise<void>>;
+	select: () => Promise<void>;
 	shutdown: () => Promise<void>;
 }
 
@@ -53,6 +55,7 @@ export interface GateSession {
 export async function startSession(
 	config: Record<string, unknown>,
 	settings: { shellCommandPrefix?: string; shellPath?: string } | (() => never),
+	provider = "antigravity",
 ): Promise<GateSession> {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-gate-"));
 	const agentDir = path.join(dir, "agent");
@@ -83,7 +86,11 @@ export async function startSession(
 	const tools = new Map<string, AnyToolDefinition>();
 	const handlers: Record<string, Handler[]> = {};
 	let providerDef: { streamSimple?: BridgeStreamSimple } | undefined;
+	const commands = new Map<string, () => Promise<void>>();
 	const pi = nooped({
+		registerCommand: (name: string, command: { handler: (args: string, context: unknown) => Promise<void> }) => {
+			commands.set(name, () => command.handler("status", ctx));
+		},
 		registerTool: (tool: AnyToolDefinition) => {
 			tools.set(tool.name, tool);
 		},
@@ -98,6 +105,8 @@ export async function startSession(
 		},
 	}) as unknown as ExtensionAPI;
 	const ctx = nooped({
+		model: { provider },
+		ui: nooped({}),
 		hasUI: false,
 		mode: "print",
 		cwd: workspace,
@@ -126,7 +135,11 @@ export async function startSession(
 		}
 		throw err;
 	}
-	return { tools, home, cwd: workspace, providerDef, shutdown: runShutdown };
+	const select = async () => {
+		ctx.model = probeModel;
+		for (const h of handlers["model_select"] ?? []) await h({ model: probeModel, source: "set" }, ctx);
+	};
+	return { tools, home, cwd: workspace, providerDef, commands, select, shutdown: runShutdown };
 }
 
 export function globalBridgeEntry(home: string): string {

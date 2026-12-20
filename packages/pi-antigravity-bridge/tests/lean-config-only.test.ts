@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const indexSource = fs.readFileSync(
-	path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "extensions", "index.ts"),
+	path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "src", "activate.ts"),
 	"utf8",
 );
 

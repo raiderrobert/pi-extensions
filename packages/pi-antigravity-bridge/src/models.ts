@@ -209,7 +209,7 @@ interface ModelsCache {
 }
 
 /** Read and validate the models cache. Returns null when missing or corrupt. */
-function readModelsCache(cachePath: string = modelsCachePath()): ModelsCache | null {
+export function readModelsCache(cachePath: string = modelsCachePath()): ModelsCache | null {
 	try {
 		const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8")) as unknown;
 		if (

@@ -15,6 +15,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 type Handler = (event: unknown, ctx: unknown) => void | Promise<void>;
 
 const AGY_ENV_KEYS = [
+	"AGY_BIN",
+	"HOME",
 	"AGY_ASK_TOOL",
 	"AGY_WEB_TOOLS",
 	"AGY_DIGEST",
@@ -54,9 +56,15 @@ async function startupNotes(agentDir: string): Promise<string[]> {
 	const prevEnvs = AGY_ENV_KEYS.map((k) => [k, process.env[k]] as const);
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	for (const k of AGY_ENV_KEYS) delete process.env[k];
+	process.env.HOME = path.dirname(agentDir);
+	process.env.AGY_BIN = path.join(agentDir, "missing-agy");
 	const notes: string[] = [];
 	const handlers: Record<string, Handler[]> = {};
+	let agy: Handler | undefined;
 	const pi = nooped({
+		registerCommand: (name: string, command: { handler: Handler }) => {
+			if (name === "agy") agy = command.handler;
+		},
 		registerTool: () => {},
 		on: (name: string, handler: Handler) => {
 			(handlers[name] ??= []).push(handler);
@@ -65,12 +73,15 @@ async function startupNotes(agentDir: string): Promise<string[]> {
 	try {
 		await factory(pi);
 		const ctx = nooped({
+			model: { provider: "antigravity" },
 			hasUI: true,
 			mode: "tui",
 			ui: nooped({ notify: (message: string) => notes.push(message) }),
 			sessionManager: { getEntries: () => [] },
 		});
 		for (const h of handlers["session_start"] ?? []) await h({ reason: "startup" }, ctx);
+		await agy!("subagents", ctx);
+		for (const h of handlers["session_shutdown"] ?? []) await h({}, ctx);
 	} finally {
 		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;

@@ -11,8 +11,19 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { normalizeContext, type SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { globalBridgeEntry, probeModel, startSession } from "./helpers/gate-session.js";
+import { globalBridgeEntry, probeModel, startSession as startIdleSession } from "./helpers/gate-session.js";
 import type { AnyToolDefinition } from "../src/approval-gate.js";
+
+async function startSession(...args: Parameters<typeof startIdleSession>) {
+	const session = await startIdleSession(...args);
+	try {
+		await session.beforeTurn();
+		return session;
+	} catch (error) {
+		await session.shutdown();
+		throw error;
+	}
+}
 
 async function runBash(tool: AnyToolDefinition, command: string): Promise<string> {
 	const result = await tool.execute("call-1", { command }, undefined, undefined, undefined as never);

@@ -101,7 +101,7 @@ Install with pi's package manager:
 pi install npm:@estebanforge/pi-antigravity-bridge
 ```
 
-Requires the **`agy` CLI** installed and authenticated. On an interactive start without it, the extension offers once per process to run Google's official installer after your confirmation, without blocking bridge startup. Linux and macOS download the install script to a temp file and run it under bash; Windows PowerShell uses `irm https://antigravity.google/cli/install.ps1 | iex`. Installation is verified before the success message. Then run `agy` once to complete Google OAuth and restart pi. The extension resolves `agy` on `$PATH`, or via `AGY_BIN`; a bad explicit override gets correction instructions instead of an install, and a too-old `agy` points at `agy update` (the installer cannot upgrade an existing install). Headless sessions print the instructions without installing.
+Requires the **`agy` CLI** installed and authenticated. On first use in an interactive session without it, the extension offers once per process to run Google's official installer after your confirmation, without blocking bridge startup. Linux and macOS download the install script to a temp file and run it under bash; Windows PowerShell uses `irm https://antigravity.google/cli/install.ps1 | iex`. Installation is verified before the success message. Then run `agy` once to complete Google OAuth and restart pi. The extension resolves `agy` on `$PATH`, or via `AGY_BIN`; a bad explicit override gets correction instructions instead of an install, and a too-old `agy` points at `agy update` (the installer cannot upgrade an existing install). Headless sessions print the instructions without installing.
 
 ## Usage
 
@@ -119,9 +119,9 @@ Or specify a model directly:
 /model antigravity/gemini-3-6-flash-medium
 ```
 
-Model ids are slugified from the `agy models` output (`Gemini 3.6 Flash (Medium)` becomes `gemini-3-6-flash-medium`). Discovery runs once at extension load. Run `/reload` after an `agy update` to refresh the list.
+Model ids are slugified from the `agy models` output (`Gemini 3.6 Flash (Medium)` becomes `gemini-3-6-flash-medium`). The picker uses the cached list or a built-in list if the cache is missing. On first use the bridge checks the cache and refreshes it in the background if needed. Run `/reload` to see the refreshed list.
 
-If `agy models` fails at load (binary missing, auth not done, network stall), a fallback catalog still populates the picker so you get a clear runtime error instead of an empty list.
+Starting pi or selecting an Antigravity model does not launch `agy` or start a localhost listener. The bridge starts on the first Antigravity turn, AskAntigravity call, or `/agy`, `/agy-stop` or `/google-account` command. If an approval gate is active, the bridge registers its tools before pi builds the first turn’s tool list.
 
 ### Bridge surface
 
@@ -175,6 +175,7 @@ The `activate_skill` catalog mirrors pi's directory-based skill discovery: the t
 /agy engine acp|stream-json   switch the turn engine (restart to apply; default acp, stream-json is the fallback; both use the agy CLI). No arguments opens the engine picker modal (TUI)
 /agy auth-manual             manual agy install and authentication commands
 /agy clear                drop all session bindings (force fresh conversations)
+/google-account           show the account and subscription used by Antigravity
 /agy-stop [runId]         stop a background AskAntigravity run (id prefix, or the only running one with no argument)
 ```
 

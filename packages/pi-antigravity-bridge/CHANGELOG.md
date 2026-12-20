@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- Starting pi or switching models no longer runs `agy` or starts the MCP server, even with Antigravity selected. The model picker uses cached or built-in entries until the bridge refreshes the cache and you run `/reload`.
+- Use `/google-account` to check the account and subscription used by Antigravity.
+
 ## [1.23.11] - 2026-12-20
 
 ### Changed

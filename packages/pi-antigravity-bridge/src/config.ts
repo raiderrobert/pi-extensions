@@ -12,9 +12,19 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { homedir } from "node:os";
 import { normalizeAgyAgentName } from "./agents.js";
 import { writeJsonAtomic } from "./atomic-write.js";
+
+function getAgentDir(): string {
+	const dir = process.env.PI_CODING_AGENT_DIR;
+	if (!dir) return path.join(homedir(), ".pi", "agent");
+	if (dir === "~") return homedir();
+	if (dir.startsWith("~/") || (process.platform === "win32" && dir.startsWith("~\\"))) {
+		return path.join(homedir(), dir.slice(2));
+	}
+	return dir;
+}
 
 /** pi's agent dir (env override PI_CODING_AGENT_DIR, else ~/.pi/agent); every
  *  bridge-owned path derives from it so isolated or rebranded pi homes keep

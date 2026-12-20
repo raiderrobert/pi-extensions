@@ -154,7 +154,7 @@ test("startMcpServer addRoute serves independent surfaces and addDirConfig: fals
 test("bridgeRealm shares one store, routes streamSimple by sessionId, and tears down only on last leave", async () => {
 	withTmpAgentDir();
 	const realm = bridgeRealm();
-	assert.equal(realm.store, bridgeRealm().store);
+	assert.equal(await realm.store(), await bridgeRealm().store());
 
 	let s1Active = false;
 	let s2Active = false;

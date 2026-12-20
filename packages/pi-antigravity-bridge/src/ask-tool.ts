@@ -17,12 +17,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { buildSessionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
 import { contentText, type ThinkingLevel } from "@earendil-works/pi-ai";
-import { Type } from "typebox";
+import { DEFAULT_TIMEOUT_MIN, type AskExecute } from "./ask-shell.js";
+import { toolModelsFromRaw } from "./ask-registration.js";
+export { registerAskAntigravityTool } from "./ask-shell.js";
+export { toolModelsFromRaw } from "./ask-registration.js";
 import {
 	BackgroundRunRegistry,
-	backgroundFlagText,
 	buildAgyArgs,
 	buildFinalPrompt,
 	buildTimeBudgetNotice,
@@ -31,10 +32,7 @@ import {
 	MAX_TIMEOUT_MINUTES,
 	CONVERSATIONS_DIR,
 	CONV_ID_RE,
-	filterHiddenModels,
-	mergeCatalog,
 	newConversationId,
-	parseModelLine,
 	resolveAgyModel,
 	snapshotConversations,
 	summarizePrompt,
@@ -43,8 +41,6 @@ import {
 } from "@estebanforge/pi-ask-shared";
 import { extensionsDataDir, loadConfig, type AgyMode, type ThinkingTier } from "./config.js";
 import { detectPermissionGateExtensions, resolveGateMode } from "./approval-detect.js";
-import { gateHooksStaged } from "./approval-hook.js";
-import { bridgeMcpConfigDir } from "./mcp-server.js";
 import { redactText } from "./redact.js";
 import { acquireBridgeSuppression } from "./mcp-registration.js";
 import { AGY_EFFORT_ORDER, spawnAgyModelsRaw, toAgyEffort } from "./models.js";
@@ -52,49 +48,12 @@ import { sweepStaleWebAgents, webAgentsRoot } from "./web-tools.js";
 
 // --- Constants -------------------------------------------------------------
 
-const AGY_DESCRIPTION = `Delegate a self-contained sub-task to Google Antigravity. agy is the CLI for Gemini, so this tool is reached under three equivalent names the user may use interchangeably: **gemini**, **antigravity**, and **agy**. When the user says "ask gemini", "ask antigravity", "ask agy", or otherwise refers to any of these, call THIS tool. agy runs its OWN tool loop: it can read, write, edit, and execute inside the workspace, then returns its final answer. Use for a second opinion from a different model family, Gemini-specific reasoning, or isolated sub-tasks you do not need to drive step-by-step. Provide a complete, self-contained task description; agy will not see this conversation.
-
-TWO MODES (you choose):
-- **One-shot (isolated)**: omit conversationId. agy starts fresh with no memory of prior calls. Use for independent questions.
-- **Continued conversation**: pass the conversationId returned in the PREVIOUS call's details (details.conversationId). agy resumes that conversation with full context intact.
-
-EXECUTION MODES (param: mode):
-- **plan**: agy proposes a plan for review-shaped tasks. NOT a security boundary: the CLI does not gate writes under plan mode (upstream google-antigravity/antigravity-cli#1181, probed 2026-10-07: the write can execute in the same turn). The run additionally stages a temporary restricted agent whose toolset has no file-editing tools, as a damper, and the skip-permissions flag is never passed. Inline the material to review - a plan run cannot fetch it.
-- **accept-edits**: agy applies edits directly inside the workspace. Default unless the configured mode is plan.
-
-COMPACT OUTPUT (param: digest): when true, the prompt is prefixed to request compact digests instead of full file contents. Defaults on for plan, off for accept-edits.
-
-THINKING LEVEL (params: thinking, effort - SYNONYMS for one knob):
-- pi calls it thinking, agy calls it effort. Same thing. Pass ONE of the two.
-- Values (pi vocabulary): minimal|low|medium|high|xhigh|max. Clamped to agy's low|medium|high; unknown values fall back to low. "peer review on high thinking" -> thinking: "high".
-- An explicit level beats a tier embedded in model ("gemini-4-carbon-high") and the configured default. Omit both for the configured default.`;
-
-// Delegations legitimately run long (research, review, analysis); a short
-// default kills the run mid-task and the caller re-pays the whole prompt.
-const DEFAULT_TIMEOUT_MIN = 30;
 const GRACE_AFTER_TIMEOUT_MS = 5000;
 const STATUS_INTERVAL_MS = 1000;
 const STATUS_TAIL_CHARS = 160;
 
-// renderCall / renderResult preview limits (match pi-claude-bridge).
-const PREVIEW_MAX_CHARS = 1000;
-const PREVIEW_MAX_LINES = 6;
 const DISCOVERY_POLL_ATTEMPTS = 5;
 const DISCOVERY_POLL_MS = 100;
-
-/** Parse raw `agy models` text into tool-catalog entries: the shared line
- *  grammar + hidden-family filter + static sonnet/opus overlay. Pure: no
- *  spawn. */
-export function toolModelsFromRaw(raw: string): ModelEntry[] {
-	return mergeCatalog(
-		filterHiddenModels(
-			raw
-				.split("\n")
-				.map(parseModelLine)
-				.filter((e): e is ModelEntry => e !== null),
-		),
-	);
-}
 
 /** Query `agy models` and return tool-catalog entries. Returns [] on failure.
  *  Kept for standalone use; the extension entry spawns once and parses via
@@ -435,18 +394,11 @@ function shapeFinalText(details: AgyDetails, outcome: AgyOutcome, timeoutMin: nu
 	return text + footer;
 }
 
-// --- Registration ----------------------------------------------------------
-
-/** Register the AskAntigravity tool. Call once from the extension entry.
- *  `entries` is the merged live+overlay catalog discovered at load. */
-export async function registerAskAntigravityTool(
+export function createAskRuntime(
 	pi: ExtensionAPI,
 	entries: ModelEntry[],
-	/** Daily file log sink (src/daily-log.ts). Records lifecycle, never
-	 *  prompt text. Level matches DailyLogger: debug is the AGY_DEBUG-only
-	 *  verbose tier; info/warn/error always land. */
-	log?: (event: string, data?: unknown, level?: "debug" | "info" | "warn" | "error") => void,
-): Promise<void> {
+	log?: AskLogFn,
+) {
 	// Orphan sweep for the plan-mode reviewer agents (SIGKILL can skip the
 	// run's finally): same pid-marker doctrine as the web delegates.
 	try {
@@ -494,21 +446,14 @@ export async function registerAskAntigravityTool(
 		guard: (run) =>
 			finishing.has(run.runId) ? `Run ${run.runId} already finished; its result is being delivered.` : null,
 	});
-	pi.on("session_shutdown", () => {
+	const shutdown = () => {
 		// Latch first so close-handler wakes stay silent, then kill children,
 		// then sweep staged artifacts (a hard exit would skip the close path).
 		for (const run of registry.dispose()) kills.get(run.runId)?.();
 		for (const fn of cleanups.values()) fn();
 		cleanups.clear();
 		kills.clear();
-	});
-	pi.registerCommand("agy-stop", {
-		description: "Stop a background AskAntigravity run (id prefix, or the only running one). Usage: /agy-stop [runId]",
-		handler: async (args, ctx) => {
-			const message = await stopBackground(args ?? "");
-			if (ctx.hasUI) ctx.ui.notify(message, "info");
-		},
-	});
+	};
 
 	/** Fire-and-forget background run: registry slot, detached agy, wake on
 	 *  settle. Mirrors the standalone pi-ask-antigravity extension call for
@@ -657,479 +602,338 @@ export async function registerAskAntigravityTool(
 		};
 	};
 
-	pi.registerTool({
-		name: "AskAntigravity",
-		label: "Ask Antigravity",
-		description: AGY_DESCRIPTION,
-		parameters: Type.Object({
-			prompt: Type.String({
-				description:
-					"Self-contained task for agy. Include all context agy needs; it cannot see this conversation.",
-			}),
-			cwd: Type.Optional(
-				Type.String({
-					description: "Absolute workspace path agy runs in. Defaults to the current project root.",
-				}),
-			),
-			model: Type.Optional(
-				Type.String({
-					description:
-						"Model alias or exact id. Omit for the configured default (gemini-helium, fast all-rounder). Gemini lines: 'gemini-helium' (default), 'gemini-4-hydrogen' (previous line), 'gemini-4-neon' (more capable), 'gemini-4-carbon' (most capable). Tier via suffix: 'gemini-helium-xhigh'. Legacy 'flash'/'pro' resolve to the deprecated 3.x era.",
-				}),
-			),
-			thinking: Type.Optional(
-				Type.String({
-					description:
-						"Thinking level (= agy effort tier). pi vocabulary: minimal|low|medium|high|xhigh|max; passes through when the target model lists the tier (the Gemini 4 line ships xhigh) and clamps to the nearest tier below otherwise. Overrides a tier embedded in `model`. Omit for the configured default.",
-				}),
-			),
-			effort: Type.Optional(
-				Type.String({
-					description:
-						"Alias for `thinking` (agy's own name for the same knob). Pass ONE of the two; different values on both is an error.",
-				}),
-			),
-			mode: Type.Optional(
-				Type.Union([Type.Literal("plan"), Type.Literal("accept-edits")], {
-					description:
-						"agy execution mode. 'plan' = plan-shaped run: the CLI does not enforce review-only (see the tool description); the staged reviewer agent's toolset omits file-editing tools as a damper. 'accept-edits' = agy applies edits. Omit to follow the configured default (plan when config mode is plan, else accept-edits).",
-				}),
-			),
-			digest: Type.Optional(
-				Type.Boolean({
-					description:
-						"Request compact digests instead of full file contents. Defaults on for plan, off for accept-edits.",
-				}),
-			),
-			conversationId: Type.Optional(
-				Type.String({
-					description:
-						"Omit for a one-shot. To CONTINUE a previous agy conversation, pass the conversationId returned in that call's details.",
-				}),
-			),
-			timeoutMinutes: Type.Optional(
-				Type.Number({ description: `Hard cap on the agy run in minutes. Default ${DEFAULT_TIMEOUT_MIN}. Fractional minutes allowed; must be above 0 and at most ${MAX_TIMEOUT_MINUTES}. The prompt carries a matching [TIME BUDGET] notice.` }),
-			),
-			includeContext: Type.Optional(
-				Type.Boolean({
-					description:
-						"When true, export the current pi conversation (resolved, as markdown) to a temp file inside the workspace and tell agy to read it first. Default false (isolated one-shot). Opt in only when the user explicitly wants agy to see the full conversation; it costs agy tokens to read.",
-				}),
-			),
-			background: Type.Optional(
-				Type.Boolean({
-					description: backgroundFlagText("conversationId"),
-					default: false,
-				}),
-			),
-		}),
-		renderCall(args, theme, _context) {
-			// Show RESOLVED model/thinking/mode (config defaults applied) so the
-			// row identifies what will actually run, not just explicit args.
-			const cfg = loadConfig();
-			const requestedModel = (args.model as string | undefined)?.trim() || cfg.defaultModel;
-			const thinkingArg = (args.thinking as string | undefined) ?? (args.effort as string | undefined);
-			const resolved =
-				resolveAgyModel(
-					requestedModel,
-					entries,
-					cfg.defaultThinking,
-					thinkingArg ? toAgyEffort(thinkingArg as ThinkingLevel, AGY_EFFORT_ORDER) : undefined,
-				) ?? { model: requestedModel };
-			const thinking: ThinkingTier = resolved.effort ?? cfg.defaultThinking;
-			// Same default rule as execute: plan when the configured mode is
-			// plan, so the row always names what will actually run.
-			const mode: AgyMode =
-				(args.mode as AgyMode | undefined) ?? (cfg.mode === "plan" ? "plan" : "accept-edits");
-			const useDigest = typeof args.digest === "boolean" ? args.digest : mode === "plan";
-			const isContinue =
-				typeof args.conversationId === "string" && CONV_ID_RE.test(args.conversationId);
+	const execute: AskExecute = async (toolCallId, params, signal, onUpdate, ctx) => {
+		// Circular-delegation guard: refuse if already running through the
+		// antigravity provider.
+		if (ctx.model?.provider === "antigravity" || ctx.model?.provider === "agy") {
+			return {
+				content: [
+					{
+						type: "text",
+						text: "Error: AskAntigravity cannot be used when the active provider is already antigravity - you're already running through it.",
+					},
+				],
+				details: emptyDetails(),
+			};
+		}
 
-			const tags: string[] = [`model=${resolved.model}`, `thinking=${thinking}`];
-			if (mode !== "accept-edits") tags.push(`mode=${mode}`);
-			if (useDigest) tags.push("digest");
-			if (isContinue) tags.push("continue");
-			if (args.includeContext) tags.push("context=full");
-			if (args.background) tags.push("bg");
+		const config = loadConfig();
+		// readOnly refusal (fail-closed): the kill switch covers this tool too.
+		// It must not be bypassable with an explicit mode param: the CLI has no
+		// review-only enforcement (upstream google-antigravity/antigravity-cli
+		// #1181), so a plan-labeled run here is not read-only.
+		if (config.readOnly) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: 'readOnly is on: AskAntigravity is refused (fail-closed; the agy CLI has no review-only enforcement, google-antigravity/antigravity-cli#1181). Run /agy readonly off to use this tool.',
+					},
+				],
+				details: emptyDetails(),
+			};
+		}
+		// Provider-parity gate wiring: the delegated spawn must ride the staged gate (driver.ts adds it to every turn) or AskAntigravity is an ungated spawn path around it; gateHooksStaged implies a live listener (a failed listener never stages).
+		const gateWanted =
+			resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions()) !== "off";
+		const gateDir = gateWanted ? (await import("./mcp-server.js")).bridgeMcpConfigDir() : undefined;
+		if (gateDir && !(await import("./approval-hook.js")).gateHooksStaged(gateDir)) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: "Error: the approval gate is required but not staged for this session, so a delegated agy run would bypass it. Restart pi and check /agy doctor; if the problem persists, set approvals.gateMode to off.",
+					},
+				],
+				details: emptyDetails(),
+			};
+		}
+		const requestedModel = (params.model as string | undefined) ?? config.defaultModel;
+		if (typeof params.model === "string" && params.model.trim().startsWith("-")) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: `model value "${params.model}" starts with "-" - not a valid model id.`,
+					},
+				],
+				details: emptyDetails(requestedModel),
+			};
+		}
+		if (
+			typeof params.thinking === "string" &&
+			typeof params.effort === "string" &&
+			params.thinking !== params.effort
+		) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: "thinking and effort are synonyms for the same knob - pass one, not both with different values.",
+					},
+				],
+				details: emptyDetails(requestedModel),
+			};
+		}
+		const thinkingArg = (params.thinking as string | undefined) ?? (params.effort as string | undefined);
+		const preferredTier = thinkingArg
+			? toAgyEffort(thinkingArg as ThinkingLevel, AGY_EFFORT_ORDER)
+			: undefined;
+		const resolved =
+			resolveAgyModel(requestedModel, entries, config.defaultThinking, preferredTier) ?? {
+				model: requestedModel,
+			};
 
-			let text = theme.fg("success", theme.bold("AskAntigravity "));
-			text += `${theme.fg("accent", `[${tags.join(", ")}]`)} `;
-
-			const prompt = String(args.prompt ?? "");
-			const truncated = prompt.length > PREVIEW_MAX_CHARS ? prompt.slice(0, PREVIEW_MAX_CHARS) : prompt;
-			const lines = truncated.split("\n").slice(0, PREVIEW_MAX_LINES);
-			text += theme.fg("muted", `"${lines.join("\n")}"`);
-			if (prompt.length > PREVIEW_MAX_CHARS || prompt.split("\n").length > PREVIEW_MAX_LINES) {
-				text += theme.fg("dim", " …");
-			}
-			return new Text(text, 0, 0);
-		},
-		renderResult(result, { expanded, isPartial }, theme, context) {
-			const d = result.details as AgyDetails | undefined;
-			if (isPartial) {
-				const status = result.content[0]?.type === "text" ? result.content[0].text : "working...";
-				return new Text(theme.fg("success", "◉ AskAntigravity ") + theme.fg("muted", status), 0, 0);
-			}
-
-			const body = result.content[0]?.type === "text" ? result.content[0].text : "";
-			const errored =
-			!!d?.refused || d?.exitCode !== 0 || !!d?.aborted || !!d?.timedOut || !!d?.empty;
-
-			let text = errored
-				? theme.fg("error", "✗ AskAntigravity error")
-				: theme.fg("success", "✓ AskAntigravity");
-
-			const rTags: string[] = [];
-			if (d?.resolvedModel || d?.model) rTags.push(`model=${d?.resolvedModel ?? d?.model}`);
-			if (d?.thinking) rTags.push(`thinking=${d.thinking}`);
-			if (d?.mode && d.mode !== "accept-edits") rTags.push(`mode=${d.mode}`);
-			if (d?.includeContext) rTags.push("context=full");
-			if (rTags.length) text += ` ${theme.fg("accent", `[${rTags.join(", ")}]`)}`;
-			if (d?.durationMs) text += ` ${theme.fg("dim", `${(d.durationMs / 1000).toFixed(1)}s`)}`;
-
-			if (expanded) {
-				if (body) text += `\n${theme.fg("toolOutput", body)}`;
-			} else {
-				const truncated = body.length > PREVIEW_MAX_CHARS ? body.slice(0, PREVIEW_MAX_CHARS) : body;
-				const lines = truncated.split("\n").slice(0, PREVIEW_MAX_LINES);
-				if (lines.length) text += `\n${theme.fg("toolOutput", lines.join("\n"))}`;
-				if (body.length > PREVIEW_MAX_CHARS || body.split("\n").length > PREVIEW_MAX_LINES) {
-					text += `\n${theme.fg("dim", `… (${context.keyHint("app.tools.expand", "to expand")})`)}`;
-				}
-			}
-			return new Text(text, 0, 0);
-		},
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			// Circular-delegation guard: refuse if already running through the
-			// antigravity provider.
-			if (ctx.model?.provider === "antigravity" || ctx.model?.provider === "agy") {
+		const start = Date.now();
+		const cwd = params.cwd || ctx.cwd || process.cwd();
+		try {
+			const stat = fs.statSync(cwd);
+			if (!stat.isDirectory()) {
 				return {
-					content: [
-						{
-							type: "text",
-							text: "Error: AskAntigravity cannot be used when the active provider is already antigravity - you're already running through it.",
-						},
-					],
-					details: emptyDetails(),
+					content: [{ type: "text", text: `cwd is not a directory: ${cwd}` }],
+					details: emptyDetails(requestedModel, resolved.model),
 				};
 			}
+		} catch {
+			return {
+				content: [{ type: "text", text: `cwd does not exist: ${cwd}` }],
+				details: emptyDetails(requestedModel, resolved.model),
+			};
+		}
 
-			const config = loadConfig();
-			// readOnly refusal (fail-closed): the kill switch covers this tool too.
-			// It must not be bypassable with an explicit mode param: the CLI has no
-			// review-only enforcement (upstream google-antigravity/antigravity-cli
-			// #1181), so a plan-labeled run here is not read-only.
-			if (config.readOnly) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: 'readOnly is on: AskAntigravity is refused (fail-closed; the agy CLI has no review-only enforcement, google-antigravity/antigravity-cli#1181). Run /agy readonly off to use this tool.',
-						},
-					],
-					details: emptyDetails(),
-				};
-			}
-			// Provider-parity gate wiring: the delegated spawn must ride the staged gate (driver.ts adds it to every turn) or AskAntigravity is an ungated spawn path around it; gateHooksStaged implies a live listener (a failed listener never stages).
-			const gateWanted =
-				resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions()) !== "off";
-			if (gateWanted && !gateHooksStaged()) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "Error: the approval gate is required but not staged for this session, so a delegated agy run would bypass it. Restart pi and check /agy doctor; if the problem persists, set approvals.gateMode to off.",
-						},
-					],
-					details: emptyDetails(),
-				};
-			}
-			const requestedModel = (params.model as string | undefined) ?? config.defaultModel;
-			if (typeof params.model === "string" && params.model.trim().startsWith("-")) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: `model value "${params.model}" starts with "-" - not a valid model id.`,
-						},
-					],
-					details: emptyDetails(requestedModel),
-				};
-			}
-			if (
-				typeof params.thinking === "string" &&
-				typeof params.effort === "string" &&
-				params.thinking !== params.effort
-			) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "thinking and effort are synonyms for the same knob - pass one, not both with different values.",
-						},
-					],
-					details: emptyDetails(requestedModel),
-				};
-			}
-			const thinkingArg = (params.thinking as string | undefined) ?? (params.effort as string | undefined);
-			const preferredTier = thinkingArg
-				? toAgyEffort(thinkingArg as ThinkingLevel, AGY_EFFORT_ORDER)
-				: undefined;
-			const resolved =
-				resolveAgyModel(requestedModel, entries, config.defaultThinking, preferredTier) ?? {
-					model: requestedModel,
-				};
+		const timeoutMin = params.timeoutMinutes ?? DEFAULT_TIMEOUT_MIN;
+		if (!(timeoutMin > 0 && Number.isFinite(timeoutMin) && timeoutMin <= MAX_TIMEOUT_MINUTES)) {
+			// timeoutMinutes: 0 would arm runProcess's watchdog with a 0ms
+			// timeout (Node clamps to 1ms) and kill the peer instantly.
+			return {
+				content: [{ type: "text", text: `timeoutMinutes must be a positive number of minutes up to ${MAX_TIMEOUT_MINUTES} (for example 0.5 for 30 seconds).` }],
+				details: emptyDetails(requestedModel, resolved.model),
+			};
+		}
 
-			const start = Date.now();
-			const cwd = params.cwd || ctx.cwd || process.cwd();
+		const rawConvId = params.conversationId;
+		const isContinuation =
+			typeof rawConvId === "string" && rawConvId.length > 0 && CONV_ID_RE.test(rawConvId);
+		const snapshot = isContinuation ? null : snapshotConversations(CONVERSATIONS_DIR);
+
+		const mode: AgyMode =
+			(params.mode as AgyMode | undefined) ?? (config.mode === "plan" ? "plan" : "accept-edits");
+		// Plan runs stage a restricted reviewer agent: its tools list has NO
+		// file-editing tool, a toolset-level damper on edits (the prompt
+		// guard alone was observed failing once - a sub-agent still edited
+		// files; the CLI itself does not enforce review-only, upstream
+		// #1181).
+		// Staging failure degrades to the legacy fallback: no agent, no skip
+		// flag, the stricter command-forbidding guard.
+		let reviewerAgent: { name: string; dir: string } | null = null;
+		if (mode === "plan") {
 			try {
-				const stat = fs.statSync(cwd);
-				if (!stat.isDirectory()) {
-					return {
-						content: [{ type: "text", text: `cwd is not a directory: ${cwd}` }],
-						details: emptyDetails(requestedModel, resolved.model),
-					};
+				reviewerAgent = stageReviewerAgent(askAgentsRoot());
+			} catch {
+				reviewerAgent = null;
+			}
+		}
+		const useDigest: boolean =
+			typeof params.digest === "boolean" ? params.digest : mode === "plan";
+		// Budget notice into the prompt BEFORE buildFinalPrompt: the plan-mode
+		// guard banners must stay the final text (last-read recency), so the
+		// notice can't go after them. The builder itself stays notice-free so
+		// callers can't double-wrap.
+		const budget = buildTimeBudgetNotice(timeoutMin * 60_000);
+		const finalPrompt: string = buildFinalPrompt(
+			budget ? `${params.prompt}\n\n${budget}` : params.prompt,
+			mode,
+			useDigest,
+			reviewerAgent !== null,
+		);
+
+		// Opt-in full-context export (isolated stays the default).
+		let contextFile: string | null = null;
+		if (params.includeContext) {
+			try {
+				const { messages } = buildSessionContext(ctx.sessionManager.getBranch());
+				if (messages.length) {
+					const md = renderAgentMessagesMarkdown(messages);
+					const ctxDir = askContextDir();
+					fs.mkdirSync(ctxDir, { recursive: true });
+					contextFile = path.join(
+						ctxDir,
+						`.ask-context-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.md`,
+					);
+					fs.writeFileSync(contextFile, md, { mode: 0o600 });
 				}
 			} catch {
+				contextFile = null;
+			}
+		}
+		const effectivePrompt = contextFile
+			? `The full pi conversation context (as markdown) is at: ${contextFile}\nRead that file first for context, then do the task below.\n\n---\n\n${finalPrompt}`
+			: finalPrompt;
+
+		log?.(
+			"ask-start",
+			{ model: resolved.model, thinking: resolved.effort ?? config.defaultThinking, mode, digest: useDigest, continue: isContinuation, timeoutMin, background: false },
+			"info",
+		);
+		// Build argv via the shared peer adapter (see buildAgyArgs there for
+		// the flag-order contract and the fail-closed plan-run rules). The
+		// bridge's permissions gate is truthy (`!== false`), so an unset
+		// config counts as enabled - same knob as the provider.
+		const args = buildAgyArgs({
+			cwd,
+			resolved,
+			mode,
+			reviewerAgentName: reviewerAgent?.name ?? null,
+			skipPermissions: config.skipPermissions !== false,
+			conversationId: isContinuation ? (rawConvId as string) : null,
+			timeoutMinutes: timeoutMin,
+			addDirs: [
+				...(contextFile ? [askContextDir()] : []),
+				...(gateDir ? [gateDir] : []),
+			],
+			extraArgs: extraArgs(),
+			prompt: effectivePrompt,
+		});
+
+		const details: AgyDetails = {
+			model: requestedModel,
+			resolvedModel: resolved.model,
+			thinking: resolved.effort ?? config.defaultThinking,
+			mode,
+			digest: useDigest,
+			conversationId: isContinuation ? (rawConvId as string) : null,
+			includeContext: contextFile !== null,
+			exitCode: 0,
+			aborted: false,
+			timedOut: false,
+			durationMs: 0,
+			stderr: "",
+		};
+
+		const binary = process.env.AGY_BIN || "agy";
+
+		const cleanupStaging = () => {
+			if (contextFile) {
+				try {
+					fs.unlinkSync(contextFile);
+				} catch {}
+			}
+			if (reviewerAgent) {
+				try {
+					fs.rmSync(reviewerAgent.dir, { recursive: true, force: true });
+				} catch {}
+			}
+		};
+
+		// Background: hand the run to the registry and return at once. The
+		// result travels back through sendMessage (wake), not this call.
+		if (params.background) {
+			if (ctx.mode === "print" || ctx.mode === "json") {
+				cleanupStaging();
 				return {
-					content: [{ type: "text", text: `cwd does not exist: ${cwd}` }],
+					content: [
+						{
+							type: "text",
+							text: "background is not available in print/json mode: the process exits before the result message can arrive. Call again without background.",
+						},
+					],
+					details: { ...details, refused: true },
+				};
+			}
+			return startBackgroundRun({
+				summary: params.prompt,
+				binary,
+				args,
+				workdir: cwd,
+				timeoutMin,
+				startAt: start,
+				details,
+				contextFile,
+				reviewerAgent,
+				modelLabel: resolved.model ?? requestedModel,
+				isContinuation,
+				snapshot,
+				conversationId: isContinuation ? (rawConvId as string) : undefined,
+			});
+		}
+
+		// One run per conversationId at a time, blocking included: a blocking
+		// resume and a background resume of the same conversation would
+		// interleave turns inside agy's session state. Declared out here so
+		// the finally can see it; set only when THIS call takes the lock.
+		let lockAcquired = false;
+		try {
+			if (isContinuation && busyHandles.has(rawConvId as string)) {
+				cleanupStaging();
+				return {
+					content: [
+						{
+							type: "text",
+							text: `conversation ${rawConvId} already has a run in flight. Wait for its result; if it is a background run, /agy-stop can stop it.`,
+						},
+					],
 					details: emptyDetails(requestedModel, resolved.model),
 				};
 			}
+			lockAcquired = isContinuation;
+			if (lockAcquired) busyHandles.add(rawConvId as string);
 
-			const timeoutMin = params.timeoutMinutes ?? DEFAULT_TIMEOUT_MIN;
-			if (!(timeoutMin > 0 && Number.isFinite(timeoutMin) && timeoutMin <= MAX_TIMEOUT_MINUTES)) {
-				// timeoutMinutes: 0 would arm runProcess's watchdog with a 0ms
-				// timeout (Node clamps to 1ms) and kill the peer instantly.
-				return {
-					content: [{ type: "text", text: `timeoutMinutes must be a positive number of minutes up to ${MAX_TIMEOUT_MINUTES} (for example 0.5 for 30 seconds).` }],
-					details: emptyDetails(requestedModel, resolved.model),
-				};
-			}
-
-			const rawConvId = params.conversationId;
-			const isContinuation =
-				typeof rawConvId === "string" && rawConvId.length > 0 && CONV_ID_RE.test(rawConvId);
-			const snapshot = isContinuation ? null : snapshotConversations(CONVERSATIONS_DIR);
-
-			const mode: AgyMode =
-				(params.mode as AgyMode | undefined) ?? (config.mode === "plan" ? "plan" : "accept-edits");
-			// Plan runs stage a restricted reviewer agent: its tools list has NO
-			// file-editing tool, a toolset-level damper on edits (the prompt
-			// guard alone was observed failing once - a sub-agent still edited
-			// files; the CLI itself does not enforce review-only, upstream
-			// #1181).
-			// Staging failure degrades to the legacy fallback: no agent, no skip
-			// flag, the stricter command-forbidding guard.
-			let reviewerAgent: { name: string; dir: string } | null = null;
-			if (mode === "plan") {
-				try {
-					reviewerAgent = stageReviewerAgent(askAgentsRoot());
-				} catch {
-					reviewerAgent = null;
-				}
-			}
-			const useDigest: boolean =
-				typeof params.digest === "boolean" ? params.digest : mode === "plan";
-			// Budget notice into the prompt BEFORE buildFinalPrompt: the plan-mode
-			// guard banners must stay the final text (last-read recency), so the
-			// notice can't go after them. The builder itself stays notice-free so
-			// callers can't double-wrap.
-			const budget = buildTimeBudgetNotice(timeoutMin * 60_000);
-			const finalPrompt: string = buildFinalPrompt(
-				budget ? `${params.prompt}\n\n${budget}` : params.prompt,
-				mode,
-				useDigest,
-				reviewerAgent !== null,
-			);
-
-			// Opt-in full-context export (isolated stays the default).
-			let contextFile: string | null = null;
-			if (params.includeContext) {
-				try {
-					const { messages } = buildSessionContext(ctx.sessionManager.getBranch());
-					if (messages.length) {
-						const md = renderAgentMessagesMarkdown(messages);
-						const ctxDir = askContextDir();
-						fs.mkdirSync(ctxDir, { recursive: true });
-						contextFile = path.join(
-							ctxDir,
-							`.ask-context-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.md`,
-						);
-						fs.writeFileSync(contextFile, md, { mode: 0o600 });
-					}
-				} catch {
-					contextFile = null;
-				}
-			}
-			const effectivePrompt = contextFile
-				? `The full pi conversation context (as markdown) is at: ${contextFile}\nRead that file first for context, then do the task below.\n\n---\n\n${finalPrompt}`
-				: finalPrompt;
-
-			log?.(
-				"ask-start",
-				{ model: resolved.model, thinking: resolved.effort ?? config.defaultThinking, mode, digest: useDigest, continue: isContinuation, timeoutMin, background: false },
-				"info",
-			);
-			// Build argv via the shared peer adapter (see buildAgyArgs there for
-			// the flag-order contract and the fail-closed plan-run rules). The
-			// bridge's permissions gate is truthy (`!== false`), so an unset
-			// config counts as enabled - same knob as the provider.
-			const args = buildAgyArgs({
+			const outcome = await runAgyProcess({
+				binary,
+				args,
 				cwd,
-				resolved,
-				mode,
-				reviewerAgentName: reviewerAgent?.name ?? null,
-				skipPermissions: config.skipPermissions !== false,
-				conversationId: isContinuation ? (rawConvId as string) : null,
-				timeoutMinutes: timeoutMin,
-				addDirs: [
-					...(contextFile ? [askContextDir()] : []),
-					...(gateWanted ? [bridgeMcpConfigDir()] : []),
-				],
-				extraArgs: extraArgs(),
-				prompt: effectivePrompt,
+				timeoutMin,
+				startAt: start,
+				details,
+				isContinuation,
+				snapshot,
+				background: false,
+				signal,
+				onPartial: onUpdate
+					? (text) => {
+							onUpdate({
+								content: [{ type: "text", text }],
+								details: { ...details, durationMs: Date.now() - start },
+							});
+						}
+					: undefined,
+				log,
 			});
 
-			const details: AgyDetails = {
-				model: requestedModel,
-				resolvedModel: resolved.model,
-				thinking: resolved.effort ?? config.defaultThinking,
-				mode,
-				digest: useDigest,
-				conversationId: isContinuation ? (rawConvId as string) : null,
-				includeContext: contextFile !== null,
-				exitCode: 0,
-				aborted: false,
-				timedOut: false,
-				durationMs: 0,
-				stderr: "",
-			};
+			const finalText = shapeFinalText(details, outcome, timeoutMin);
 
-			const binary = process.env.AGY_BIN || "agy";
-
-			const cleanupStaging = () => {
-				if (contextFile) {
-					try {
-						fs.unlinkSync(contextFile);
-					} catch {}
-				}
-				if (reviewerAgent) {
-					try {
-						fs.rmSync(reviewerAgent.dir, { recursive: true, force: true });
-					} catch {}
-				}
-			};
-
-			// Background: hand the run to the registry and return at once. The
-			// result travels back through sendMessage (wake), not this call.
-			if (params.background) {
-				if (ctx.mode === "print" || ctx.mode === "json") {
-					cleanupStaging();
-					return {
-						content: [
-							{
-								type: "text",
-								text: "background is not available in print/json mode: the process exits before the result message can arrive. Call again without background.",
-							},
-						],
-						details: { ...details, refused: true },
-					};
-				}
-				return startBackgroundRun({
-					summary: params.prompt,
-					binary,
-					args,
-					workdir: cwd,
-					timeoutMin,
-					startAt: start,
-					details,
-					contextFile,
-					reviewerAgent,
-					modelLabel: resolved.model ?? requestedModel,
-					isContinuation,
-					snapshot,
-					conversationId: isContinuation ? (rawConvId as string) : undefined,
-				});
+			if (outcome.aborted || outcome.timedOut || outcome.exitCode !== 0) {
+				return { content: [{ type: "text", text: finalText }], details };
 			}
 
-			// One run per conversationId at a time, blocking included: a blocking
-			// resume and a background resume of the same conversation would
-			// interleave turns inside agy's session state. Declared out here so
-			// the finally can see it; set only when THIS call takes the lock.
-			let lockAcquired = false;
-			try {
-				if (isContinuation && busyHandles.has(rawConvId as string)) {
-					cleanupStaging();
-					return {
-						content: [
-							{
-								type: "text",
-								text: `conversation ${rawConvId} already has a run in flight. Wait for its result; if it is a background run, /agy-stop can stop it.`,
-							},
-						],
-						details: emptyDetails(requestedModel, resolved.model),
-					};
-				}
-				lockAcquired = isContinuation;
-				if (lockAcquired) busyHandles.add(rawConvId as string);
-
-				const outcome = await runAgyProcess({
-					binary,
-					args,
-					cwd,
-					timeoutMin,
-					startAt: start,
-					details,
-					isContinuation,
-					snapshot,
-					background: false,
-					signal,
-					onPartial: onUpdate
-						? (text) => {
-								onUpdate({
-									content: [{ type: "text", text }],
-									details: { ...details, durationMs: Date.now() - start },
-								});
-							}
-						: undefined,
-					log,
-				});
-
-				const finalText = shapeFinalText(details, outcome, timeoutMin);
-
-				if (outcome.aborted || outcome.timedOut || outcome.exitCode !== 0) {
-					return { content: [{ type: "text", text: finalText }], details };
-				}
-
-				// Exit 0 with no output keeps its dedicated failure result
-				// (headless auto-deny); see shapeFinalText for the note.
-				if (!outcome.answerText) {
-					return { content: [{ type: "text", text: finalText }], details };
-				}
-
-				// Clear the last partial status line (claude-bridge idiom) so the
-				// running-tail preview doesn't linger under the final answer.
-				onUpdate?.({
-					content: [{ type: "text", text: "" }],
-					details: { ...details },
-				});
-
-				return {
-					content: [{ type: "text", text: finalText }],
-					details,
-				};
-			} catch (err) {
-				details.durationMs = Date.now() - start;
-				const msg = err instanceof Error ? err.message : String(err);
-				log?.("ask-fail", { error: msg, durationMs: details.durationMs }, "error");
-				return { content: [{ type: "text", text: `failed to run agy: ${msg}` }], details };
-			} finally {
-				if (lockAcquired) busyHandles.delete(rawConvId as string);
-				cleanupStaging();
+			// Exit 0 with no output keeps its dedicated failure result
+			// (headless auto-deny); see shapeFinalText for the note.
+			if (!outcome.answerText) {
+				return { content: [{ type: "text", text: finalText }], details };
 			}
-		},
-	});
+
+			// Clear the last partial status line (claude-bridge idiom) so the
+			// running-tail preview doesn't linger under the final answer.
+			onUpdate?.({
+				content: [{ type: "text", text: "" }],
+				details: { ...details },
+			});
+
+			return {
+				content: [{ type: "text", text: finalText }],
+				details,
+			};
+		} catch (err) {
+			details.durationMs = Date.now() - start;
+			const msg = err instanceof Error ? err.message : String(err);
+			log?.("ask-fail", { error: msg, durationMs: details.durationMs }, "error");
+			return { content: [{ type: "text", text: `failed to run agy: ${msg}` }], details };
+		} finally {
+			if (lockAcquired) busyHandles.delete(rawConvId as string);
+			cleanupStaging();
+		}
+	};
+	return { execute, stopBackground, shutdown };
 }
 
 // --- Full-context export (opt-in includeContext) --------------------------
@@ -1197,7 +1001,7 @@ function askContextDir(): string {
 	return extensionsDataDir();
 }
 
-interface AgyDetails {
+export interface AgyDetails {
 	model: string | null;
 	resolvedModel: string | null;
 	thinking: ThinkingTier | null;

@@ -50,6 +50,7 @@ interface FakeSessionCtx {
 
 function makeCtx(workspace: string, s: FakeSessionCtx) {
 	return nooped({
+		model: { provider: "antigravity" },
 		hasUI: false,
 		mode: "print",
 		cwd: workspace,
@@ -161,6 +162,29 @@ afterEach(async () => {
 	}
 });
 
+test("the last registered provider routes a cold stream to an earlier session", async () => {
+	const h = await setupHarness();
+	activeCleanup = h.cleanup;
+	const first = await h.mount();
+	const last = await h.mount();
+	const context = (sessionId: string) => makeCtx(h.workspace, {
+		sessionId, sessionFile: path.join(h.dir, sessionId + ".jsonl"), leafId: "tip", branchLen: 1,
+	});
+	const a = context("first");
+	const b = context("last");
+	await first.emit("session_start", { reason: "startup" }, a);
+	await last.emit("session_start", { reason: "startup" }, b);
+	try {
+		await h.runTurn(last.streamSimple, "first");
+		const store = await bridgeRealm().store();
+		expect(store.get(sessionKey({ sessionId: "first" }, h.workspace, "acp"))).not.toBeNull();
+		expect(store.get(sessionKey({ sessionId: "last" }, h.workspace, "acp"))).toBeNull();
+	} finally {
+		await last.emit("session_shutdown", { reason: "quit" }, b);
+		await first.emit("session_shutdown", { reason: "quit" }, a);
+	}
+});
+
 describe("tip /clone handler handoff", () => {
 	test("binds cloned session across session_before_fork -> session_shutdown -> session_start using branch length", async () => {
 		const h = await setupHarness();
@@ -193,7 +217,7 @@ describe("tip /clone handler handoff", () => {
 		await inst2.emit("session_start", { reason: "fork", previousSessionFile: parentFile }, cloneCtx);
 
 		const cloneKey = sessionKey({ sessionId: "clone-sid" }, h.workspace, "acp", false);
-		expect(bridgeRealm().store.get(cloneKey)?.conversationId).toBe("forked-fake-session-0001");
+		expect((await bridgeRealm().store()).get(cloneKey)?.conversationId).toBe("forked-fake-session-0001");
 		await inst2.emit("session_shutdown", { reason: "quit" }, cloneCtx);
 	});
 
@@ -227,7 +251,7 @@ describe("tip /clone handler handoff", () => {
 		await inst2.emit("session_start", { reason: "fork", previousSessionFile: parentFile }, cloneCtx);
 
 		const cloneKey = sessionKey({ sessionId: "clone-sid" }, h.workspace, "acp", false);
-		expect(bridgeRealm().store.get(cloneKey)).toBeNull();
+		expect((await bridgeRealm().store()).get(cloneKey)).toBeNull();
 		await inst2.emit("session_shutdown", { reason: "quit" }, cloneCtx);
 	});
 
@@ -283,7 +307,7 @@ describe("tip /clone handler handoff", () => {
 		await inst2.emit("session_start", { reason: "fork", previousSessionFile: parentFile }, cloneCtx);
 
 		const cloneKey = sessionKey({ sessionId: "clone-sid" }, h.workspace, "acp", false);
-		expect(bridgeRealm().store.get(cloneKey)).toBeNull();
+		expect((await bridgeRealm().store()).get(cloneKey)).toBeNull();
 		expect(bridgeRealm().consumeFork(parentFile, 3)).toEqual({});
 		await inst2.emit("session_shutdown", { reason: "quit" }, cloneCtx);
 	});

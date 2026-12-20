@@ -17,19 +17,17 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import {
-	createAssistantMessageEventStream,
-	type Api,
-	type AssistantMessage,
-	type AssistantMessageEventStream,
-	type Model,
-	type SimpleStreamOptions,
-	type TranscriptContext,
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEventStream,
+	Model,
+	SimpleStreamOptions,
+	TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { logsDir } from "./config.js";
-import { unregisterBridgeServer } from "./mcp-registration.js";
-import { startMcpServer, type McpBridgeDeps, type McpServerHandle, type McpStartResult } from "./mcp-server.js";
-import { SessionStore, type AgySession } from "./sessions.js";
+import type { McpBridgeDeps, McpServerHandle, McpStartResult } from "./mcp-server.js";
+import type { SessionStore, AgySession } from "./sessions.js";
 
 const REALM_KEY = Symbol.for("pi-antigravity-bridge.runtime");
 const REALM_BRAND = Symbol.for("pi-antigravity-bridge.realm.brand");
@@ -95,7 +93,7 @@ export interface RealmSession {
 }
 
 export interface BridgeRealm {
-	readonly store: SessionStore;
+	store(): Promise<SessionStore>;
 	readonly streamSimple: BridgeStreamSimple;
 	join(port: SessionPort): RealmSession;
 	/** Stash a native ACP `session/fork` binding across Pi's reload for tip `/clone`. */
@@ -132,7 +130,8 @@ class Realm implements BridgeRealm {
 	#server: McpServerHandle | null = null;
 	#closing: Promise<void> = Promise.resolve();
 
-	get store(): SessionStore {
+	async store(): Promise<SessionStore> {
+		const { SessionStore } = await import("./sessions.js");
 		this.#store ??= new SessionStore();
 		return this.#store;
 	}
@@ -157,7 +156,7 @@ class Realm implements BridgeRealm {
 				left = true;
 				member.route?.remove();
 				this.#members.delete(member);
-				if (this.#members.size === 0) await this.#teardown();
+				if (![...this.#members].some((m) => m.bridge)) await this.#teardown();
 			},
 		};
 	}
@@ -221,9 +220,10 @@ class Realm implements BridgeRealm {
 		member.bridge = deps;
 		member.log = log;
 		const first = this.#starting === null;
-		const starting = (this.#starting ??= this.#closing.then(() =>
-			startMcpServer(this.#router, { log: (event, data) => this.#log(event, data), addDirConfig: false }),
-		));
+		const starting = (this.#starting ??= this.#closing.then(async () => {
+			const { startMcpServer } = await import("./mcp-server.js");
+			return startMcpServer(this.#router, { log: (event, data) => this.#log(event, data), addDirConfig: false });
+		}));
 		let started: McpStartResult;
 		try {
 			started = await starting;
@@ -265,6 +265,7 @@ class Realm implements BridgeRealm {
 			const started = await starting;
 			await started.handle?.close();
 			fs.rmSync(approvalHookScriptPath(), { force: true });
+			const { unregisterBridgeServer } = await import("./mcp-registration.js");
 			unregisterBridgeServer(process.pid);
 		})().catch(() => {
 			/* best effort */
@@ -329,29 +330,43 @@ class Realm implements BridgeRealm {
 	}
 }
 
-function refusedStream(model: Model<Api>, message: string): AssistantMessageEventStream {
-	const stream = createAssistantMessageEventStream();
-	const error: AssistantMessage = {
-		role: "assistant",
-		content: [],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+export function deferredStream(source: Promise<AssistantMessageEventStream>): AssistantMessageEventStream {
+	const deferred: Pick<AssistantMessageEventStream, keyof AssistantMessageEventStream> = {
+		async *[Symbol.asyncIterator]() {
+			yield* await source;
 		},
-		stopReason: "error",
-		errorMessage: message,
-		timestamp: Date.now(),
+		result: async () => (await source).result(),
+		push: (event) => { void source.then((stream) => stream.push(event)); },
+		end: (result) => { void source.then((stream) => stream.end(result)); },
 	};
-	stream.push({ type: "error", reason: "error", error });
-	stream.end();
-	return stream;
+	return deferred as AssistantMessageEventStream;
+}
+
+export function refusedStream(model: Model<Api>, message: string): AssistantMessageEventStream {
+	return deferredStream(import("@earendil-works/pi-ai").then(({ createAssistantMessageEventStream }) => {
+		const stream = createAssistantMessageEventStream();
+		const error: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: message,
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "error", reason: "error", error });
+		stream.end();
+		return stream;
+	}));
 }
 
 function isRealm(value: unknown): value is Realm {

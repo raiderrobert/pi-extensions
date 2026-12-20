@@ -121,7 +121,7 @@ Or specify a model directly:
 
 Model ids are slugified from the `agy models` output (`Gemini 3.6 Flash (Medium)` becomes `gemini-3-6-flash-medium`). The picker uses the cached list or a built-in list if the cache is missing. On first use the bridge checks the cache and refreshes it in the background if needed. Run `/reload` to see the refreshed list.
 
-Starting pi on another provider does not launch `agy` or start a localhost listener. The bridge starts when you select or stream an Antigravity model, run `/agy` or `/google-account`, or use AskAntigravity with an approval gate.
+Starting pi or selecting an Antigravity model does not launch `agy` or start a localhost listener. The bridge starts on the first Antigravity turn, AskAntigravity call, or `/agy`, `/agy-stop` or `/google-account` command. If an approval gate is active, the bridge registers its tools before pi builds the first turn’s tool list.
 
 ### Bridge surface
 

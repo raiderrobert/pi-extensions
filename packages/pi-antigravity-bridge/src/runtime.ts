@@ -26,7 +26,6 @@ import type {
 	TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { logsDir } from "./config.js";
-import { unregisterBridgeServer } from "./mcp-registration.js";
 import type { McpBridgeDeps, McpServerHandle, McpStartResult } from "./mcp-server.js";
 import type { SessionStore, AgySession } from "./sessions.js";
 
@@ -266,6 +265,7 @@ class Realm implements BridgeRealm {
 			const started = await starting;
 			await started.handle?.close();
 			fs.rmSync(approvalHookScriptPath(), { force: true });
+			const { unregisterBridgeServer } = await import("./mcp-registration.js");
 			unregisterBridgeServer(process.pid);
 		})().catch(() => {
 			/* best effort */

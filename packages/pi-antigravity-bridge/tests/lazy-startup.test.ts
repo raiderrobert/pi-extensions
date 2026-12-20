@@ -15,6 +15,38 @@ vi.mock("@earendil-works/pi-coding-agent", async (original) => {
 	observed.loaded.add("pi-coding-agent");
 	return original();
 });
+vi.mock("@estebanforge/pi-ask-shared", async (original) => {
+	observed.loaded.add("@estebanforge/pi-ask-shared");
+	return original();
+});
+vi.mock("../src/ask-registration.js", async (original) => {
+	observed.loaded.add("../src/ask-registration.js");
+	return original();
+});
+vi.mock("../src/web-tools.js", async (original) => {
+	observed.loaded.add("../src/web-tools.js");
+	return original();
+});
+vi.mock("../src/models.js", async (original) => {
+	observed.loaded.add("models");
+	return original();
+});
+vi.mock("../src/daily-log.js", async (original) => {
+	observed.loaded.add("daily-log");
+	return original();
+});
+vi.mock("../src/native-fileops.js", async (original) => {
+	observed.loaded.add("native-fileops");
+	return original();
+});
+vi.mock("../src/mcp-registration.js", async (original) => {
+	observed.loaded.add("mcp-registration");
+	return original();
+});
+vi.mock("../src/activate.js", async (original) => {
+	observed.loaded.add("activate");
+	return original();
+});
 vi.mock("../src/ask-tool.js", async (original) => {
 	observed.loaded.add("ask execution");
 	return original();
@@ -70,15 +102,37 @@ vi.mock("node:child_process", async (original) => {
 	};
 });
 
-test("a different provider needs no CLI, ACP, dialogs, sessions or MCP until selected", async () => {
-	const session = await startSession({ engine: "acp" }, {}, "openai-codex");
+test("startup and selection stay cold even with Antigravity as the default", async () => {
+	for (const provider of ["openai-codex", "antigravity"]) {
+		const session = await startSession({ engine: "acp", webTools: true }, {}, provider);
+		try {
+			expect(session.tools.has("agy_web_search")).toBe(true);
+			expect(session.tools.has("AskAntigravity")).toBe(true);
+			if (provider === "openai-codex") await session.beforeTurn();
+			await session.select();
+		} finally {
+			await session.shutdown();
+		}
+		expect([...observed.loaded]).toEqual([]);
+		expect(observed.starts).toBe(0);
+		expect(observed.probes).toBe(0);
+	}
+});
+
+test("first stream and concurrent command share activation", async () => {
+	const session = await startSession({ engine: "acp", approvals: { gateMode: "off" } }, {}, "antigravity");
 	try {
 		expect([...observed.loaded]).toEqual([]);
 		expect(observed.starts).toBe(0);
 		expect(observed.probes).toBe(0);
 		expect(session.providerDef?.streamSimple).toBeTypeOf("function");
 		expect([...session.commands.keys()].sort()).toEqual(["agy", "agy-stop", "google-account"]);
-		await Promise.all([session.select(), session.select()]);
+		await session.beforeTurn();
+		expect([...observed.loaded]).toEqual([]);
+		const { normalizeContext } = await import("@earendil-works/pi-ai");
+		const stream = session.providerDef!.streamSimple!(probeModel, normalizeContext({ messages: [] }));
+		const [result] = await Promise.all([stream.result(), session.commands.get("agy")!()]);
+		expect(result.provider).toBe("antigravity");
 		expect(observed.starts).toBe(1);
 		expect(observed.loaded.has("@modelcontextprotocol/sdk/server/index.js")).toBe(true);
 		expect(observed.loaded.has("../src/acp/driver.js")).toBe(true);
@@ -88,13 +142,13 @@ test("a different provider needs no CLI, ACP, dialogs, sessions or MCP until sel
 	}
 });
 
-test("stopping a nonexistent run does not start the bridge when delegation is disabled", async () => {
+test("/agy-stop activates the bridge even when delegation is disabled", async () => {
 	const session = await startSession({ askTool: false }, {}, "openai-codex");
 	const starts = observed.starts;
 	try {
 		expect(session.tools.has("AskAntigravity")).toBe(false);
 		await session.commands.get("agy-stop")!();
-		expect(observed.starts).toBe(starts);
+		expect(observed.starts).toBe(starts + 1);
 	} finally {
 		await session.shutdown();
 	}
@@ -111,7 +165,7 @@ test("a failed cold stream reports the error and the next activation retries", a
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("injected MCP startup failure");
 		observed.fail = false;
-		await session.select();
+		await session.commands.get("agy")!();
 		expect(observed.starts).toBe(starts + 2);
 	} finally {
 		observed.fail = false;
@@ -119,12 +173,35 @@ test("a failed cold stream reports the error and the next activation retries", a
 	}
 });
 
-test("/agy can activate a cold session without a model switch", async () => {
+test("AskAntigravity advertises the same limits and background behavior as the runtime", async () => {
+	const session = await startSession({}, {});
+	try {
+		const { backgroundFlagText, MAX_TIMEOUT_MINUTES } = await import("@estebanforge/pi-ask-shared");
+		const schema = session.tools.get("AskAntigravity")!.parameters;
+		expect(schema.properties.background.description).toBe(backgroundFlagText("conversationId"));
+		expect(schema.properties.timeoutMinutes.description).toContain(`at most ${MAX_TIMEOUT_MINUTES}.`);
+	} finally {
+		await session.shutdown();
+	}
+});
+
+test("an ungated AskAntigravity call activates a cold session", async () => {
+	const session = await startSession({ approvals: { gateMode: "off" } }, {}, "openai-codex");
+	const starts = observed.starts;
+	try {
+		await session.tools.get("AskAntigravity")!.execute("t1", { prompt: "test", timeoutMinutes: 0 }, undefined, undefined, { cwd: session.cwd } as never);
+		expect(observed.starts).toBe(starts + 1);
+	} finally {
+		await session.shutdown();
+	}
+});
+
+test.each(["agy", "agy-stop", "google-account"])("/%s can activate a cold session without a model switch", async (command) => {
 	const starts = observed.starts;
 	const session = await startSession({ engine: "acp" }, {}, "claude-bridge");
 	try {
 		expect(observed.starts).toBe(starts);
-		await session.commands.get("agy")!();
+		await session.commands.get(command)!();
 		expect(observed.starts).toBe(starts + 1);
 	} finally {
 		await session.shutdown();

@@ -649,32 +649,6 @@ export async function createRuntime(
 	// a settled twin re-arm; the settled record prevents any double wake.
 	on("session_start", (event, ctx) => {
 		try {
-			const sm = ctx.sessionManager as {
-				getSessionId?: () => string;
-				getSessionFile?: () => string | undefined;
-				getBranch?: () => unknown[];
-			};
-			if (event.reason !== "fork") {
-				const sessionFile = sm.getSessionFile?.();
-				if (sessionFile) realm.clearForkFor(sessionFile);
-			} else if (event.previousSessionFile) {
-				const entryCount = sm.getBranch ? sm.getBranch().length : ctx.sessionManager.getEntries().length;
-				const { record, miss } = realm.consumeFork(event.previousSessionFile, entryCount);
-				if (record) {
-					const sid = sm.getSessionId?.();
-					const key = sessionKey(sid ? { sessionId: sid } : undefined, ctx.cwd, engine, leanAgent);
-					store.set(key, record);
-					fileLog.log("session-fork-bound", { key, conversationId: record.conversationId, entryCount }, "info");
-				} else if (miss) {
-					fileLog.log("session-fork-miss", { reason: miss, entryCount }, "warn");
-				}
-			}
-		} catch (err) {
-			fileLog.log("session-fork-bind-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
-		}
-	});
-	on("session_start", (event, ctx) => {
-		try {
 			const records: Array<{ customType: string; data: unknown }> = [];
 			for (const e of ctx.sessionManager.getEntries()) {
 				if ("customType" in e && e.customType === "agy-background-watch") {
@@ -1400,6 +1374,7 @@ export async function createRuntime(
 
 	return {
 		emit,
+		log: fileLog.log.bind(fileLog),
 		command,
 		replay,
 		streamSimple,

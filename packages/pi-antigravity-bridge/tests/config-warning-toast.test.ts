@@ -60,7 +60,11 @@ async function startupNotes(agentDir: string): Promise<string[]> {
 	process.env.AGY_BIN = path.join(agentDir, "missing-agy");
 	const notes: string[] = [];
 	const handlers: Record<string, Handler[]> = {};
+	let agy: Handler | undefined;
 	const pi = nooped({
+		registerCommand: (name: string, command: { handler: Handler }) => {
+			if (name === "agy") agy = command.handler;
+		},
 		registerTool: () => {},
 		on: (name: string, handler: Handler) => {
 			(handlers[name] ??= []).push(handler);
@@ -76,6 +80,7 @@ async function startupNotes(agentDir: string): Promise<string[]> {
 			sessionManager: { getEntries: () => [] },
 		});
 		for (const h of handlers["session_start"] ?? []) await h({ reason: "startup" }, ctx);
+		await agy!("subagents", ctx);
 		for (const h of handlers["session_shutdown"] ?? []) await h({}, ctx);
 	} finally {
 		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;

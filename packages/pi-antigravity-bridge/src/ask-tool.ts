@@ -18,8 +18,10 @@ import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { buildSessionContext } from "@earendil-works/pi-coding-agent";
 import { contentText, type ThinkingLevel } from "@earendil-works/pi-ai";
-import { DEFAULT_TIMEOUT_MIN, toolModelsFromRaw, type AskExecute } from "./ask-registration.js";
-export { registerAskAntigravityTool, toolModelsFromRaw } from "./ask-registration.js";
+import { DEFAULT_TIMEOUT_MIN, type AskExecute } from "./ask-shell.js";
+import { toolModelsFromRaw } from "./ask-registration.js";
+export { registerAskAntigravityTool } from "./ask-shell.js";
+export { toolModelsFromRaw } from "./ask-registration.js";
 import {
 	BackgroundRunRegistry,
 	buildAgyArgs,
@@ -396,7 +398,6 @@ export function createAskRuntime(
 	pi: ExtensionAPI,
 	entries: ModelEntry[],
 	log?: AskLogFn,
-	ensureGate?: () => Promise<unknown>,
 ) {
 	// Orphan sweep for the plan-mode reviewer agents (SIGKILL can skip the
 	// run's finally): same pid-marker doctrine as the web delegates.
@@ -635,7 +636,6 @@ export function createAskRuntime(
 		// Provider-parity gate wiring: the delegated spawn must ride the staged gate (driver.ts adds it to every turn) or AskAntigravity is an ungated spawn path around it; gateHooksStaged implies a live listener (a failed listener never stages).
 		const gateWanted =
 			resolveGateMode(config.approvals.gateMode, detectPermissionGateExtensions()) !== "off";
-		if (gateWanted) await ensureGate?.();
 		const gateDir = gateWanted ? (await import("./mcp-server.js")).bridgeMcpConfigDir() : undefined;
 		if (gateDir && !(await import("./approval-hook.js")).gateHooksStaged(gateDir)) {
 			return {

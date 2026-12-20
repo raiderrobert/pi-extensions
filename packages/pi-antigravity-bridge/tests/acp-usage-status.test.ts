@@ -71,7 +71,11 @@ async function createHarness(
 
 	const statuses: Array<string | undefined> = [];
 	const handlers: Record<string, Handler[]> = {};
+	let agy: Handler | undefined;
 	const pi = nooped({
+		registerCommand: (name: string, command: { handler: Handler }) => {
+			if (name === "agy") agy = command.handler;
+		},
 		registerTool: () => {},
 		on: (name: string, handler: Handler) => {
 			(handlers[name] ??= []).push(handler);
@@ -98,6 +102,7 @@ async function createHarness(
 	};
 
 	await emit("session_start", { reason: "startup" });
+	await agy!("subagents", ctx);
 
 	const logsDir = path.join(rootDir, "extensions-data", "estebanforge", "pi-antigravity-bridge", "logs");
 

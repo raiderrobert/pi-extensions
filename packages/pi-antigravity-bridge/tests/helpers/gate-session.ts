@@ -14,7 +14,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 
 type Handler = (event: unknown, ctx: unknown) => void | Promise<void>;
 
-const AGY_ENV_KEYS = ["AGY_ENGINE", "AGY_APPROVALS", "AGY_APPROVALS_MODE", "AGY_BRIDGE_TOOLS"] as const;
+const AGY_ENV_KEYS = ["AGY_ENGINE", "AGY_APPROVALS", "AGY_APPROVALS_MODE", "AGY_BRIDGE_TOOLS", "AGY_ASK_TOOL", "AGY_WEB_TOOLS"] as const;
 const SCRATCH_ENV_KEYS = ["PI_CODING_AGENT_DIR", "HOME", "AGY_BIN"] as const;
 
 /** Minimal Antigravity model ref for driving the registered streamSimple. */
@@ -47,6 +47,7 @@ export interface GateSession {
 	providerDef: { streamSimple?: BridgeStreamSimple } | undefined;
 	commands: Map<string, () => Promise<void>>;
 	select: () => Promise<void>;
+	beforeTurn: () => Promise<void>;
 	shutdown: () => Promise<void>;
 }
 
@@ -89,7 +90,7 @@ export async function startSession(
 	const commands = new Map<string, () => Promise<void>>();
 	const pi = nooped({
 		registerCommand: (name: string, command: { handler: (args: string, context: unknown) => Promise<void> }) => {
-			commands.set(name, () => command.handler("status", ctx));
+			commands.set(name, () => command.handler(name === "agy" ? "subagents" : "", ctx));
 		},
 		registerTool: (tool: AnyToolDefinition) => {
 			tools.set(tool.name, tool);
@@ -139,7 +140,10 @@ export async function startSession(
 		ctx.model = probeModel;
 		for (const h of handlers["model_select"] ?? []) await h({ model: probeModel, source: "set" }, ctx);
 	};
-	return { tools, home, cwd: workspace, providerDef, commands, select, shutdown: runShutdown };
+	const beforeTurn = async () => {
+		for (const h of handlers["before_agent_start"] ?? []) await h({}, ctx);
+	};
+	return { tools, home, cwd: workspace, providerDef, commands, select, beforeTurn, shutdown: runShutdown };
 }
 
 export function globalBridgeEntry(home: string): string {

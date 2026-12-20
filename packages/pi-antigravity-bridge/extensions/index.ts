@@ -1,10 +1,8 @@
 import path from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import { loadText, renderText } from "../src/lazy-text.js";
-import { loadConfig, logsDir } from "../src/config.js";
-import { createDailyLogger } from "../src/daily-log.js";
-import { entriesFromRaw, FALLBACK_MODELS, loadModelCatalogRaw, readModelsCache, toPiModel } from "../src/models.js";
-import { collectNativeFileOps } from "../src/native-fileops.js";
+import { loadConfig } from "../src/config.js";
+import { entriesFromRaw, FALLBACK_MODELS, readModelsCache, toPiModel } from "../src/model-catalog.js";
 import type { PollRunData } from "../src/poll-fold.js";
 import type { NativeDisplayEvent } from "../src/provider.js";
 import { bridgeRealm, deferredStream, liveSessionId, refusedStream, type BridgeStreamSimple, type RealmSession } from "../src/runtime.js";
@@ -33,7 +31,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	async function start(): Promise<Runtime> {
 		if (!session) throw new Error("Antigravity bridge: no live session");
 		const { event, ctx, member } = session;
-		const [{ createRuntime }] = await Promise.all([import("../src/activate.js"), loadText()]);
+		const [{ createRuntime }, { loadModelCatalogRaw }] = await Promise.all([
+			import("../src/activate.js"),
+			import("../src/models.js"),
+			loadText(),
+		]);
 		const instance = await createRuntime(pi, member, entries, usingFallback, engine, leanAgent);
 		try {
 			await instance.emit("session_start", event, ctx);
@@ -91,23 +93,54 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			conversationId: () => runtime?.conversationId(),
 		});
 		session = { event, ctx, member };
-		if (runtime) await runtime.emit("session_start", event, ctx);
-		else if (ctx.model?.provider === "antigravity") await activate();
+		try {
+			const sm = ctx.sessionManager;
+			if (event.reason !== "fork") {
+				const file = sm.getSessionFile?.();
+				if (file) realm.clearForkFor(file);
+			} else if (event.previousSessionFile) {
+				const count = sm.getBranch?.().length ?? sm.getEntries().length;
+				const { record, miss } = realm.consumeFork(event.previousSessionFile, count);
+				if (record) {
+					const { sessionKey } = await import("../src/session-key.js");
+					const store = await realm.store();
+					const key = sessionKey({ sessionId: liveSessionId(sm) }, ctx.cwd, engine, leanAgent);
+					store.set(key, record);
+					await store.flush();
+				} else if (miss) {
+					runtime?.log("session-fork-miss", { reason: miss, entryCount: count }, "warn");
+				}
+			}
+		} catch (error) {
+			console.error("[antigravity-bridge] session fork binding failed", error);
+		}
+		await runtime?.emit("session_start", event, ctx);
 	});
 	pi.on("model_select", async (event, ctx) => {
-		if (event.model.provider === "antigravity" && session) await activate();
+		if (session) session.ctx = ctx;
 		await runtime?.emit("model_select", event, ctx);
 	});
+	pi.on("before_agent_start", async (_event, ctx) => {
+		if (runtime || !session || ctx.model?.provider !== "antigravity") return;
+		const mode = loadConfig().approvals.gateMode;
+		if (mode === "off") return;
+		if (mode === "auto") {
+			const { detectPermissionGateExtensions } = await import("../src/approval-detect.js");
+			if (!detectPermissionGateExtensions().length) return;
+		}
+		await activate();
+	});
 	pi.on("session_before_tree", (event) => session?.member.claim(event.signal));
-	pi.on("session_before_compact", (event, ctx) => {
+	pi.on("session_before_compact", async (event, ctx) => {
 		session?.member.claim(event.signal);
 		try {
 			// Native ACP activity lives only in display entries the summarizer
 			// never sees; fileOps is what carries it into the summary (#32).
 			// Older peer builds may omit branchEntries despite the type (#32).
+			const { collectNativeFileOps } = await import("../src/native-fileops.js");
 			collectNativeFileOps(event.branchEntries ?? [], event.preparation.fileOps);
 		} catch (err) {
-			toolLog.log("native-fileops-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
+			runtime?.log("native-fileops-error", { error: err instanceof Error ? err.message : String(err) }, "warn");
 		}
 		return runtime?.emit("session_before_compact", event, ctx);
 	});
@@ -144,20 +177,22 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		},
 	});
 
-	const toolLog = createDailyLogger({ dir: logsDir() });
 	if (config.askTool) {
-		const { registerAskAntigravityTool, toolModelsFromRaw } = await import("../src/ask-registration.js");
+		const { registerAskAntigravityTool } = await import("../src/ask-shell.js");
 		const catalog = raw || entries.flatMap((e) => e.efforts?.map((tier) => `${e.full}-${tier}`) ?? [e.full]).join("\n");
-		await registerAskAntigravityTool(pi, toolModelsFromRaw(catalog), toolLog.log.bind(toolLog), activate);
+		await registerAskAntigravityTool(pi, catalog, (...args) => runtime?.log(...args), activate);
 	} else {
 		pi.registerCommand("agy-stop", {
 			description: "Stop a background AskAntigravity run.",
-			handler: async (_args, ctx) => ctx.ui.notify("AskAntigravity is disabled. No runs to stop.", "info"),
+			handler: async (_args, ctx) => {
+				await activate();
+				ctx.ui.notify("AskAntigravity is disabled. No runs to stop.", "info");
+			},
 		});
 	}
 	if (config.webTools) {
-		const { registerWebTools } = await import("../src/web-tools.js");
-		registerWebTools(pi, { log: toolLog.log.bind(toolLog) });
+		const { registerWebTools } = await import("../src/web-shell.js");
+		registerWebTools(pi);
 	}
 
 	// Display-only wrapper tool: the provider emits mutating agy steps as

@@ -175,7 +175,6 @@ describe("tip /clone handler handoff", () => {
 			branchLen: 3,
 			entriesLen: 7, // side branches from prior /tree jumps
 		});
-		parentCtx.model.provider = "openai-codex";
 		const cloneCtx = makeCtx(h.workspace, {
 			sessionId: "clone-sid",
 			sessionFile: cloneFile,

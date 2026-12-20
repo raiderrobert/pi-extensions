@@ -10,8 +10,6 @@
 // tools already pass for their throwaway agents). ACP has no agent slot in
 // per-turn agent selection, so the bridge refuses it at the command level.
 
-import { spawnAgyRaw } from "./models.js";
-
 /** Agent names are agy agent-dir names: filesystem-safe tokens. */
 export const AGENT_NAME_MAX = 128;
 const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -60,5 +58,6 @@ export function normalizeAgyAgentName(value: string | undefined): string | undef
  *  failure, cap) parses to [], so callers can treat "no agents" and "could
  *  not ask" the same way the command layer renders it. */
 export async function listAgyAgents(binary: string = "agy"): Promise<string[]> {
+	const { spawnAgyRaw } = await import("./models.js");
 	return parseAgyAgentsRaw(await spawnAgyRaw(binary, ["agent"]));
 }
